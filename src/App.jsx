@@ -126,14 +126,16 @@ const THEMES = {
 
 
 // ─── Layout ───────────────────────────────────────────────────────────────────
-const NODES_PER_ROW = 8;
-const H_GAP = 24;   // min horizontal gap between nodes
-const V_GAP = 60;   // vertical gap between rows (beyond NODE_H)
-const Y_JITTER = 8; // max random vertical offset within a row
-const SPREAD_X = 1000; // initial random X spread before separation
+const NODES_PER_ROW = 8;  // nodes per depth layer
+const H_GAP = 28;         // minimum horizontal gap between nodes
+const ROW_H = 160;        // vertical distance between layers (NODE_H + spacing)
 
 function computeLayout(txns, apiEdges) {
-  // Assign layers by epoch: newest = layer 0 (top), older = higher layers
+  if (txns.length === 0) {
+    return { positions: {}, edges: [], bounds: { minX: -400, maxX: 400, minY: -100, maxY: 400 } };
+  }
+
+  // Sort newest → oldest; layer index increases with depth (newer = top)
   const sorted = [...txns].sort((a, b) => b.timestamp - a.timestamp);
   const layerOf = {};
   sorted.forEach((tx, i) => { layerOf[tx.id] = Math.floor(i / NODES_PER_ROW); });
@@ -142,38 +144,33 @@ function computeLayout(txns, apiEdges) {
   txns.forEach(tx => { (byLayer[layerOf[tx.id] ?? 0] ??= []).push(tx); });
 
   const positions = {};
-  const rowH = NODE_H + V_GAP;
 
   Object.entries(byLayer).forEach(([liStr, txs]) => {
     const li = Number(liStr);
-    const rng = seededRand(li * 9999 + txs.length * 31);
-    const baseY = li * rowH;
+    const rng = seededRand(li * 7919 + txs.length * 104729);
+    const baseY = li * ROW_H;
 
-    // Give each node a random center X and a small Y jitter
+    // Random center-X per node within a wide spread
+    const SPREAD = Math.max(txs.length, 4) * (NODE_W + H_GAP) * 1.6;
     const nodes = txs.map(tx => ({
       tx,
-      cx: (rng() - 0.5) * SPREAD_X,
-      cy: baseY + (rng() - 0.5) * Y_JITTER * 2,
+      cx: (rng() - 0.5) * SPREAD,
     }));
 
-    // Sort by X so the separation pass is a single forward sweep
+    // Sort by X then push apart until minimum spacing is met
     nodes.sort((a, b) => a.cx - b.cx);
-
-    // Forward pass: push nodes right until minimum spacing is met
     const minStep = NODE_W + H_GAP;
     for (let i = 1; i < nodes.length; i++) {
       if (nodes[i].cx < nodes[i - 1].cx + minStep)
         nodes[i].cx = nodes[i - 1].cx + minStep;
     }
 
-    // Re-center the row around x=0
-    if (nodes.length > 0) {
-      const mid = (nodes[0].cx + nodes[nodes.length - 1].cx) / 2;
-      nodes.forEach(n => { n.cx -= mid; });
-    }
-
-    nodes.forEach(({ tx, cx, cy }) => {
-      positions[tx.id] = { x: cx - NODE_W / 2, y: cy };
+    // Center the row around x = 0
+    const mid = nodes.length > 1
+      ? (nodes[0].cx + nodes[nodes.length - 1].cx) / 2
+      : nodes[0]?.cx ?? 0;
+    nodes.forEach(({ tx, cx }) => {
+      positions[tx.id] = { x: cx - mid - NODE_W / 2, y: baseY };
     });
   });
 
@@ -604,39 +601,60 @@ export default function DAGVisualizer() {
   useEffect(() => {
     setLoading(true);
     setFetchError(null);
+
     fetch(`${API_BASE}/api/dagtxns`)
       .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
       .then(data => {
         if (!Array.isArray(data) || data.length === 0) throw new Error("No transactions found");
-        const latestId = data[0].transaction_id;
+
+        // Step 1: take the 30 most recent transactions
+        const top30 = data.slice(0, 30);
+
+        // Step 2: collect every unique previousTransactionID referenced by those 30
+        const prevIds = new Set();
+        top30.forEach(tx => {
+          const allTokens = [
+            ...(Array.isArray(tx.tokens) ? tx.tokens : []),
+            ...Object.values(typeof tx.tokens === "object" && !Array.isArray(tx.tokens) ? tx.tokens : {}).flat(),
+            ...(Array.isArray(tx.committedTokens) ? tx.committedTokens : []),
+          ];
+          allTokens.forEach(tok => {
+            if (tok?.previousTransactionID) prevIds.add(tok.previousTransactionID);
+          });
+        });
+
+        // Step 3: fetch each unique previous txn (deduplicated, not already in top30)
+        const top30Ids = new Set(top30.map(t => t.transaction_id));
+        const toFetch = [...prevIds].filter(id => !top30Ids.has(id));
+
         return Promise.all([
-          Promise.resolve(data),
-          fetch(`${API_BASE}/api/dagtxn/${encodeURIComponent(latestId)}?depth=100`)
-            .then(r => { if (!r.ok) return { transactions: [], edges: [] }; return r.json(); })
-            .catch(() => ({ transactions: [], edges: [] })),
+          Promise.resolve(top30),
+          ...toFetch.map(id =>
+            fetch(`${API_BASE}/api/dagtxn/${encodeURIComponent(id)}?depth=1`)
+              .then(r => r.ok ? r.json() : { transactions: [] })
+              .catch(() => ({ transactions: [] }))
+          ),
         ]);
       })
-      .then(([allTxns, dagData]) => {
-        // Merge dagtxns + dagtxn subgraph so every edge endpoint has a position
-        const seen = new Set(allTxns.map(t => t.transaction_id));
-        const subgraphTxns = Array.isArray(dagData.transactions) ? dagData.transactions : [];
-        const merged = [...allTxns, ...subgraphTxns.filter(t => !seen.has(t.transaction_id))];
+      .then(([top30, ...ancestorResults]) => {
+        const seen = new Set(top30.map(t => t.transaction_id));
+        const ancestorTxns = [];
+        ancestorResults.forEach(res => {
+          (Array.isArray(res.transactions) ? res.transactions : []).forEach(t => {
+            if (!seen.has(t.transaction_id)) { seen.add(t.transaction_id); ancestorTxns.push(t); }
+          });
+          // Some endpoints return the tx directly (not wrapped)
+          if (res.transaction_id && !seen.has(res.transaction_id)) {
+            seen.add(res.transaction_id); ancestorTxns.push(res);
+          }
+        });
+
+        const merged = [...top30, ...ancestorTxns];
         const mappedTxns = merged.map(mapTransaction);
         setTransactions(mappedTxns);
 
-        // Always derive edges from every token's previousTransactionID.
-        // This ensures every loaded transaction has its full ancestor chain,
-        // regardless of what the dagtxn subgraph endpoint returns.
         const edgeSeen = new Set();
         const edges = [];
-
-        // Seed with any edges the API explicitly returned
-        (Array.isArray(dagData.edges) ? dagData.edges : []).forEach(e => {
-          const key = `${e.from}:${e.to}`;
-          if (!edgeSeen.has(key)) { edgeSeen.add(key); edges.push(e); }
-        });
-
-        // Add one edge per token per transaction (from tx → previousTransactionID)
         mappedTxns.forEach(tx => {
           tx.tokens.forEach(tok => {
             if (!tok.prevTxId) return;
@@ -644,7 +662,6 @@ export default function DAGVisualizer() {
             if (!edgeSeen.has(key)) { edgeSeen.add(key); edges.push({ from: tx.id, to: tok.prevTxId }); }
           });
         });
-
         setApiEdges(edges);
       })
       .catch(e => setFetchError(e.message))
@@ -719,7 +736,7 @@ export default function DAGVisualizer() {
     <div ref={containerRef}
       style={{ width: "100vw", height: "100vh", background: th.bg, overflow: "hidden", position: "relative", fontFamily: "monospace", transition: "background 0.3s" }}
       onMouseDown={onMouseDown} onMouseMove={onMouseMove} onMouseUp={onMouseUp} onMouseLeave={onMouseUp}
-      onClick={e => { if (!e.target.closest("[data-node]") && !e.target.closest("button")) setSelectedId(null); }}>
+      onDoubleClick={e => { if (!e.target.closest("[data-node]") && !e.target.closest("button")) setSelectedId(null); }}>
 
       {/* Background */}
       <div style={{ position: "absolute", inset: 0, background: th.gBg, pointerEvents: "none", transition: "background 0.3s" }} />
