@@ -1,0 +1,16 @@
+{
+  "name": "Rubix Explorer",
+  "short_name": "Rubix Explorer",
+  "description": "Rubix Decentralized Network Explorer",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#030a1a",
+  "theme_color": "#030a1a",
+  "icons": [
+    {
+      "src": "/rubix-icon.png",
+      "sizes": "any",
+      "type": "image/png"
+    }
+  ]
+}
