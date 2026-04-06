@@ -9,7 +9,7 @@
   "icons": [
     {
       "src": "/rubix-icon.png",
-      "sizes": "any",
+      "sizes": "56x58",
       "type": "image/png"
     }
   ]

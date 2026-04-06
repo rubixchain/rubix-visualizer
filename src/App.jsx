@@ -4,12 +4,8 @@ import { Search, X } from "lucide-react";
 // ─── Constants ────────────────────────────────────────────────────────────────
 const NODE_W = 172;
 const NODE_H = 88;
-
-// ─── Seeded RNG ───────────────────────────────────────────────────────────────
-function seededRand(seed) {
-  let s = seed;
-  return () => { s = (s * 1664525 + 1013904223) & 0xffffffff; return (s >>> 0) / 0xffffffff; };
-}
+const LAYER_H = 200;
+const SCATTER_NUDGE = 8;
 
 const TOKEN_COLORS = { RBT:"#8b5cf6",FT:"#10b981",NFT:"#ec4899",SC:"#f97316",default:"#94a3b8" };
 const STATUS_COLORS = { confirmed:"#e1b524ff",pending:"#f59e0b" };
@@ -124,60 +120,60 @@ const THEMES = {
   },
 };
 
+// ─── Seeded RNG ───────────────────────────────────────────────────────────────
+function seededRand(seed) {
+  let s = seed;
+  return () => { s = (s * 1664525 + 1013904223) & 0xffffffff; return (s >>> 0) / 0xffffffff; };
+}
 
 // ─── Layout ───────────────────────────────────────────────────────────────────
-const NODES_PER_ROW = 8;
-const H_GAP = 24;   // min horizontal gap between nodes
-const V_GAP = 60;   // vertical gap between rows (beyond NODE_H)
-const Y_JITTER = 8; // max random vertical offset within a row
-const SPREAD_X = 1000; // initial random X spread before separation
-
-function computeLayout(txns, apiEdges) {
+function computeLayout(txns, apiEdges, viewW = 1440) {
   // Assign layers by epoch: newest = layer 0 (top), older = higher layers
   const sorted = [...txns].sort((a, b) => b.timestamp - a.timestamp);
+  const LAYER_SIZE = 10;
   const layerOf = {};
-  sorted.forEach((tx, i) => { layerOf[tx.id] = Math.floor(i / NODES_PER_ROW); });
+  sorted.forEach((tx, i) => { layerOf[tx.id] = Math.floor(i / LAYER_SIZE); });
 
   const byLayer = {};
   txns.forEach(tx => { (byLayer[layerOf[tx.id] ?? 0] ??= []).push(tx); });
 
-  const positions = {};
-  const rowH = NODE_H + V_GAP;
+  // Fill ~75% of the viewport width at a comfortable zoom level (~0.85)
+  const SCATTER_X = (viewW / 0.95) * 1;
 
+  const positions = {};
   Object.entries(byLayer).forEach(([liStr, txs]) => {
     const li = Number(liStr);
     const rng = seededRand(li * 9999 + txs.length * 31);
-    const baseY = li * rowH;
-
-    // Give each node a random center X and a small Y jitter
-    const nodes = txs.map(tx => ({
-      tx,
-      cx: (rng() - 0.5) * SPREAD_X,
-      cy: baseY + (rng() - 0.5) * Y_JITTER * 2,
-    }));
-
-    // Sort by X so the separation pass is a single forward sweep
-    nodes.sort((a, b) => a.cx - b.cx);
-
-    // Forward pass: push nodes right until minimum spacing is met
-    const minStep = NODE_W + H_GAP;
-    for (let i = 1; i < nodes.length; i++) {
-      if (nodes[i].cx < nodes[i - 1].cx + minStep)
-        nodes[i].cx = nodes[i - 1].cx + minStep;
-    }
-
-    // Re-center the row around x=0
-    if (nodes.length > 0) {
-      const mid = (nodes[0].cx + nodes[nodes.length - 1].cx) / 2;
-      nodes.forEach(n => { n.cx -= mid; });
-    }
-
-    nodes.forEach(({ tx, cx, cy }) => {
-      positions[tx.id] = { x: cx - NODE_W / 2, y: cy };
+    const count = txs.length;
+    const visY = li * LAYER_H;
+    txs.forEach((tx, i) => {
+      const t = count === 1 ? 0.5 : i / (count - 1);
+      const baseX = (t - 0.5) * SCATTER_X;
+      const jitterX = (rng() - 0.5) * (SCATTER_X / Math.max(count, 1)) * 1.1;
+      const jitterY = (rng() - 0.5) * SCATTER_NUDGE * 2;
+      positions[tx.id] = { x: baseX + jitterX - NODE_W / 2, y: visY + jitterY };
     });
   });
 
-  // Edges filtered to nodes we have positions for
+  const ids = Object.keys(positions);
+  const MIN_X = NODE_W + 20, MIN_Y = NODE_H + 16;
+  const iters = Math.min(20, ids.length > 200 ? 5 : 20);
+  for (let iter = 0; iter < iters; iter++) {
+    for (let a = 0; a < ids.length; a++) {
+      for (let b = a + 1; b < ids.length; b++) {
+        const pa = positions[ids[a]], pb = positions[ids[b]];
+        const dx = pb.x - pa.x, dy = pb.y - pa.y;
+        const ox = MIN_X - Math.abs(dx), oy = MIN_Y - Math.abs(dy);
+        if (ox > 0 && oy > 0) {
+          const px = (ox / 2 + 4) * Math.sign(dx || 1);
+          const py = (oy / 2 + 4) * Math.sign(dy || 1) * 0.5;
+          pa.x -= px; pb.x += px; pa.y -= py; pb.y += py;
+        }
+      }
+    }
+  }
+
+  // Use API-provided edges, filtered to nodes we have positions for
   const edges = (apiEdges || [])
     .filter(e => positions[e.from] && positions[e.to])
     .map(e => ({ ...e, token: e.token || "RBT" }));
@@ -289,44 +285,6 @@ function PanJoystick({ onPan, isDark }) {
   );
 }
 
-// ─── Minimap ──────────────────────────────────────────────────────────────────
-function Minimap({ positions, edges, bounds, transform, viewW, viewH, onPan, th }) {
-  const MM_W = 140, MM_H = 160;
-  const bW = bounds.maxX - bounds.minX || 1, bH = bounds.maxY - bounds.minY || 1;
-  const scale = Math.min(MM_W / bW, MM_H / bH) * 0.88;
-  const offX = (MM_W - bW * scale) / 2, offY = (MM_H - bH * scale) / 2;
-  const toMM = (x, y) => ({ x: (x - bounds.minX) * scale + offX, y: (y - bounds.minY) * scale + offY });
-  const vpX = (-transform.x / transform.scale - bounds.minX) * scale + offX;
-  const vpY = (-transform.y / transform.scale - bounds.minY) * scale + offY;
-  const vpW = (viewW / transform.scale) * scale, vpH = (viewH / transform.scale) * scale;
-
-  return (
-    <div style={{ position: "absolute", bottom: 60, right: 20, zIndex: 60, background: th.bgPanel, border: `1px solid ${th.border}`, borderRadius: 10, overflow: "hidden", boxShadow: "0 4px 20px rgba(0,0,0,0.2)" }}
-      onClick={e => {
-        const rect = e.currentTarget.getBoundingClientRect();
-        const wx = (e.clientX - rect.left - offX) / scale + bounds.minX;
-        const wy = (e.clientY - rect.top - offY - 26) / scale + bounds.minY;
-        onPan(-wx * transform.scale + viewW / 2, -wy * transform.scale + viewH / 2);
-      }}>
-      <div style={{ padding: "5px 10px", borderBottom: `1px solid ${th.borderMuted}`, display: "flex", alignItems: "center", gap: 6 }}>
-        <div style={{ width: 5, height: 5, borderRadius: "50%", background: "#22d3ee" }} />
-        <span style={{ color: th.t4, fontSize: 8, fontFamily: "monospace", letterSpacing: 1.5 }}>MINIMAP</span>
-      </div>
-      <svg width={MM_W} height={MM_H} style={{ display: "block", cursor: "crosshair" }}>
-        {edges.filter((_, i) => i % 2 === 0).map((e, i) => {
-          const f = positions[e.from], t = positions[e.to]; if (!f || !t) return null;
-          const fp = toMM(f.x + NODE_W / 2, f.y + NODE_H / 2), tp = toMM(t.x + NODE_W / 2, t.y + NODE_H / 2);
-          return <line key={i} x1={fp.x} y1={fp.y} x2={tp.x} y2={tp.y} stroke={tc(e.token)} strokeWidth={0.5} opacity={0.25} />;
-        })}
-        {Object.entries(positions).map(([id, pos]) => {
-          const p = toMM(pos.x, pos.y);
-          return <rect key={id} x={p.x} y={p.y} width={Math.max(2, NODE_W * scale)} height={Math.max(1.5, NODE_H * scale)} rx={1} fill="rgba(34,211,238,0.18)" stroke="rgba(34,211,238,0.45)" strokeWidth={0.5} />;
-        })}
-        <rect x={vpX} y={vpY} width={Math.max(4, vpW)} height={Math.max(4, vpH)} fill="rgba(34,211,238,0.05)" stroke="#22d3ee" strokeWidth={1} rx={2} />
-      </svg>
-    </div>
-  );
-}
 
 // ─── Edges ────────────────────────────────────────────────────────────────────
 function EdgesLayer({ edges, positions, ancestorIds, hoveredAncestors, transform }) {
@@ -372,28 +330,41 @@ function truncateAddr(addr) {
   return `${addr.slice(0, 4)}...${addr.slice(-4)}`;
 }
 
+function CopyBtn({ value }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      onClick={e => { e.stopPropagation(); navigator.clipboard.writeText(value || ""); setCopied(true); setTimeout(() => setCopied(false), 1500); }}
+      style={{ background: "none", border: "none", cursor: "pointer", padding: "2px 4px", color: copied ? "#10b981" : "#374151", fontSize: 15, lineHeight: 1, flexShrink: 0 }}
+      title="Copy"
+    >
+      {copied ? "✓" : "⎘"}
+    </button>
+  );
+}
+
 function AddrField({ label, value, color, th }) {
   const [hovered, setHovered] = useState(false);
   return (
     <div style={{ flex: 1, padding: "8px 10px", background: th.bgItem, borderRadius: 6, minWidth: 0, position: "relative" }}>
-      <div style={{ color: th.t4, fontSize: 10, letterSpacing: 1, textTransform: "uppercase" }}>{label}</div>
-      <div
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
-        style={{ color: th.t1, fontSize: 11, marginTop: 3, cursor: "default" }}
-      >
-        {truncateAddr(value)}
+      <div style={{ color: th.t4, fontSize: 10, letterSpacing: 1, textTransform: "uppercase", marginBottom: 3 }}>{label}</div>
+      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+        <div
+          onMouseEnter={() => setHovered(true)}
+          onMouseLeave={() => setHovered(false)}
+          style={{ color: th.t1, fontSize: 11, cursor: "default", flex: 1, minWidth: 0 }}
+        >
+          {truncateAddr(value)}
+        </div>
+        {value && <CopyBtn value={value} />}
       </div>
       {hovered && value && (
         <div style={{
           position: "absolute", bottom: "calc(100% + 6px)", left: 0, right: 0,
-          background: color + "18",
-          border: `1px solid ${color}55`,
-          borderRadius: 6, padding: "6px 8px",
-          color: color, fontSize: 9, wordBreak: "break-all",
-          zIndex: 300, backdropFilter: "blur(8px)",
-          boxShadow: `0 4px 16px rgba(0,0,0,0.3), 0 0 12px ${color}22`,
-          fontFamily: "monospace",
+          background: color + "18", border: `1px solid ${color}55`,
+          borderRadius: 6, padding: "6px 8px", color: color, fontSize: 9,
+          wordBreak: "break-all", zIndex: 300, backdropFilter: "blur(8px)",
+          boxShadow: `0 4px 16px rgba(0,0,0,0.3), 0 0 12px ${color}22`, fontFamily: "monospace",
         }}>
           {value}
         </div>
@@ -452,22 +423,13 @@ function TxNode({ tx, x, y, selected, isAncestor, dimmed, onSelect, th }) {
         }} />
       )}
       <div style={{ padding: "8px 10px 7px", position: "relative", height: "100%", boxSizing: "border-box", display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
-        {/* Hash + time ago */}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-          <div style={{ color: isActive ? "#22d3ee" : th.t1, fontSize: 11, fontWeight: 700, fontFamily: "monospace", textShadow: isActive ? "0 0 14px rgba(34,211,238,0.5)" : "none", letterSpacing: "0.5px" }}>
-            {tx.hash.toUpperCase()}
-          </div>
-          <div style={{ color: "#22d3ee", fontSize: 10, fontFamily: "monospace", whiteSpace: "nowrap", marginLeft: 4, marginTop: 1, textShadow: "0 0 8px rgba(34,211,238,0.6)" }}>
-            {timeAgo(tx.timestamp)}
-          </div>
+        {/* Truncated txn ID */}
+        <div style={{ color: isActive ? "#22d3ee" : th.t1, fontSize: 11, fontWeight: 700, fontFamily: "monospace", textShadow: isActive ? "0 0 14px rgba(34,211,238,0.5)" : "none", letterSpacing: "0.5px" }}>
+          {tx.id ? `${tx.id.slice(0, 8)}......${tx.id.slice(-8)}` : "—"}
         </div>
-        {/* Token type dots + count */}
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          {tx.tokens.slice(0, 5).map((tok, i) => (
-            <div key={i} style={{ width: 6, height: 6, borderRadius: "50%", background: tc(tok.symbol), boxShadow: isActive ? `0 0 4px ${tc(tok.symbol)}` : "none", flexShrink: 0 }} />
-          ))}
-          {tx.value > 5 && <span style={{ color: "#f5c842", fontSize: 8, fontFamily: "monospace" }}>+{tx.value - 5}</span>}
-          {tx.value === 0 && <span style={{ color: "#475569", fontSize: 8, fontFamily: "monospace" }}>no tokens</span>}
+        {/* Time at bottom */}
+        <div style={{ color: "#22d3ee", fontSize: 10, fontFamily: "monospace", textShadow: "0 0 8px rgba(34,211,238,0.6)" }}>
+          {timeAgo(tx.timestamp)}
         </div>
       </div>
     </div>
@@ -482,7 +444,6 @@ function DetailPanel({ tx, onClose, th }) {
   useEffect(() => { setTokenPage(0); }, [tx?.id]);
 
   if (!tx) return null;
-  const statusCol = sc(tx.status);
   const totalPages = Math.ceil(tx.tokens.length / TOKEN_PAGE_SIZE);
   const pagedTokens = tx.tokens.slice(tokenPage * TOKEN_PAGE_SIZE, (tokenPage + 1) * TOKEN_PAGE_SIZE);
 
@@ -491,20 +452,12 @@ function DetailPanel({ tx, onClose, th }) {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14 }}>
         <div style={{ flex: 1, minWidth: 0, marginRight: 8 }}>
           <div style={{ color: th.t4, fontSize: 10, letterSpacing: 2, textTransform: "uppercase", marginBottom: 3 }}>Transaction ID</div>
-          <div style={{ color: th.t1, fontSize: 11, fontWeight: 700, wordBreak: "break-all" }}>{tx.id}</div>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 4 }}>
+            <div style={{ color: th.t1, fontSize: 11, fontWeight: 700, wordBreak: "break-all", flex: 1 }}>{tx.id}</div>
+            <CopyBtn value={tx.id} />
+          </div>
         </div>
         <button onClick={onClose} style={{ background: "none", border: "none", color: th.t3, cursor: "pointer", fontSize: 20, padding: 0, flexShrink: 0 }}>×</button>
-      </div>
-
-      <div style={{ display: "flex", gap: 6, marginBottom: 14, flexWrap: "wrap" }}>
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "4px 11px", borderRadius: 20, background: statusCol + "15", border: `1px solid ${statusCol}35`, color: statusCol, fontSize: 11 }}>
-          <div style={{ width: 6, height: 6, borderRadius: "50%", background: "currentColor" }} />{tx.status}
-        </div>
-        {tx.network && (
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "4px 11px", borderRadius: 20, background: "rgba(34,211,238,0.08)", border: "1px solid rgba(34,211,238,0.2)", color: "#22d3ee", fontSize: 11 }}>
-            {tx.network}
-          </div>
-        )}
       </div>
 
       <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
@@ -588,8 +541,11 @@ export default function DAGVisualizer() {
 
   const [transactions, setTransactions] = useState([]);
   const [apiEdges, setApiEdges] = useState([]);
+  const [visibleCount, setVisibleCount] = useState(500);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState(null);
+
+  const visibleTxns = useMemo(() => transactions.slice(0, visibleCount), [transactions, visibleCount]);
 
   const txMap = useMemo(() => Object.fromEntries(transactions.map(t => [t.id, t])), [transactions]);
 
@@ -604,39 +560,23 @@ export default function DAGVisualizer() {
   useEffect(() => {
     setLoading(true);
     setFetchError(null);
-    fetch(`${API_BASE}/api/dagtxns`)
+    fetch(`${API_BASE}/api/dagtxns?limit=1000&depth=5`)
       .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
       .then(data => {
-        if (!Array.isArray(data) || data.length === 0) throw new Error("No transactions found");
-        const latestId = data[0].transaction_id;
-        return Promise.all([
-          Promise.resolve(data),
-          fetch(`${API_BASE}/api/dagtxn/${encodeURIComponent(latestId)}?depth=100`)
-            .then(r => { if (!r.ok) return { transactions: [], edges: [] }; return r.json(); })
-            .catch(() => ({ transactions: [], edges: [] })),
-        ]);
-      })
-      .then(([allTxns, dagData]) => {
-        // Merge dagtxns + dagtxn subgraph so every edge endpoint has a position
-        const seen = new Set(allTxns.map(t => t.transaction_id));
-        const subgraphTxns = Array.isArray(dagData.transactions) ? dagData.transactions : [];
-        const merged = [...allTxns, ...subgraphTxns.filter(t => !seen.has(t.transaction_id))];
-        const mappedTxns = merged.map(mapTransaction);
+        // Support both { transactions, edges } (new API) and flat array (old API)
+        const txns = Array.isArray(data) ? data : (Array.isArray(data.transactions) ? data.transactions : []);
+        if (txns.length === 0) throw new Error("No transactions found");
+
+        const mappedTxns = txns.map(mapTransaction);
         setTransactions(mappedTxns);
 
-        // Always derive edges from every token's previousTransactionID.
-        // This ensures every loaded transaction has its full ancestor chain,
-        // regardless of what the dagtxn subgraph endpoint returns.
+        // Deduplicate edges, supplementing API edges with token-derived ones
         const edgeSeen = new Set();
         const edges = [];
-
-        // Seed with any edges the API explicitly returned
-        (Array.isArray(dagData.edges) ? dagData.edges : []).forEach(e => {
+        (Array.isArray(data.edges) ? data.edges : []).forEach(e => {
           const key = `${e.from}:${e.to}`;
           if (!edgeSeen.has(key)) { edgeSeen.add(key); edges.push(e); }
         });
-
-        // Add one edge per token per transaction (from tx → previousTransactionID)
         mappedTxns.forEach(tx => {
           tx.tokens.forEach(tok => {
             if (!tok.prevTxId) return;
@@ -644,7 +584,6 @@ export default function DAGVisualizer() {
             if (!edgeSeen.has(key)) { edgeSeen.add(key); edges.push({ from: tx.id, to: tok.prevTxId }); }
           });
         });
-
         setApiEdges(edges);
       })
       .catch(e => setFetchError(e.message))
@@ -657,13 +596,19 @@ export default function DAGVisualizer() {
     return () => window.removeEventListener("resize", h);
   }, []);
 
+  useEffect(() => {
+    const h = e => { if (e.key === "Escape") setSelectedId(null); };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, []);
+
   const resetView = useCallback(() => {
     setTransform({ x: viewSize.w / 2, y: 96, scale: 0.9 });
   }, [viewSize.w]);
 
-  const { positions, edges, bounds } = useMemo(
-    () => computeLayout(transactions, apiEdges),
-    [transactions, apiEdges]
+  const { positions, edges } = useMemo(
+    () => computeLayout(visibleTxns, apiEdges, viewSize.w),
+    [visibleTxns, apiEdges, viewSize.w]
   );
 
   const ancestorIds = useMemo(() => {
@@ -696,7 +641,7 @@ export default function DAGVisualizer() {
     const el = containerRef.current; if (!el) return;
     const handler = e => {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.1 : 0.91;
+      const factor = e.deltaY < 0 ? 1.18 : 0.85;
       const rect = el.getBoundingClientRect();
       const mx = e.clientX - rect.left, my = e.clientY - rect.top;
       setTransform(t => {
@@ -719,7 +664,7 @@ export default function DAGVisualizer() {
     <div ref={containerRef}
       style={{ width: "100vw", height: "100vh", background: th.bg, overflow: "hidden", position: "relative", fontFamily: "monospace", transition: "background 0.3s" }}
       onMouseDown={onMouseDown} onMouseMove={onMouseMove} onMouseUp={onMouseUp} onMouseLeave={onMouseUp}
-      onClick={e => { if (!e.target.closest("[data-node]") && !e.target.closest("button")) setSelectedId(null); }}>
+      onDoubleClick={e => { if (!e.target.closest("[data-node]") && !e.target.closest("button")) setSelectedId(null); }}>
 
       {/* Background */}
       <div style={{ position: "absolute", inset: 0, background: th.gBg, pointerEvents: "none", transition: "background 0.3s" }} />
@@ -751,7 +696,7 @@ export default function DAGVisualizer() {
       {/* Nodes */}
       <div style={{ position: "absolute", inset: 0, overflow: "hidden", pointerEvents: "none" }}>
         <div style={{ position: "absolute", transformOrigin: "0 0", pointerEvents: "auto", transform: `translate(${transform.x}px,${transform.y}px) scale(${transform.scale})` }}>
-          {transactions.map(tx => {
+          {visibleTxns.map(tx => {
             const pos = positions[tx.id]; if (!pos) return null;
             const isAncestor = ancestorIds ? ancestorIds.has(tx.id) && tx.id !== selectedId : false;
             const isHoverAncestor = hoveredAncestors ? hoveredAncestors.has(tx.id) : false;
@@ -766,6 +711,18 @@ export default function DAGVisualizer() {
           })}
         </div>
       </div>
+
+      {/* Show More */}
+      {visibleCount < transactions.length && (
+        <div style={{ position: "absolute", bottom: 28, left: "50%", transform: "translateX(-50%)", zIndex: 90 }}>
+          <button
+            onClick={() => setVisibleCount(c => Math.min(c + 500, transactions.length))}
+            style={{ padding: "10px 28px", background: "#1c1917", color: "#fbbf24", border: "1px solid #78716c", borderRadius: 999, fontSize: 13, fontWeight: 600, fontFamily: "monospace", cursor: "pointer", letterSpacing: 0.5, boxShadow: "0 4px 20px rgba(0,0,0,0.25)" }}
+          >
+            Show More ({transactions.length - visibleCount} remaining)
+          </button>
+        </div>
+      )}
 
       {/* Ancestor banner */}
       {hoveredId && hoveredAncestors && (
@@ -878,9 +835,6 @@ export default function DAGVisualizer() {
 
       {selectedId && <DetailPanel tx={txMap[selectedId]} onClose={() => setSelectedId(null)} th={th} />}
 
-      <Minimap positions={positions} edges={edges} bounds={bounds}
-        transform={transform} viewW={viewSize.w} viewH={viewSize.h}
-        onPan={(x, y) => setTransform(t => ({ ...t, x, y }))} th={th} />
 
       {/* <ZoomBadge scale={transform.scale} nodeCount={transactions.length} th={th} /> */}
 
